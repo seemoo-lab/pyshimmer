@@ -22,7 +22,11 @@ from typing import BinaryIO
 import pytest
 
 from pyshimmer import EChannelType, ChannelDataType
-from pyshimmer.bluetooth.bt_api import BluetoothRequestHandler, ShimmerBluetooth
+from pyshimmer.bluetooth.bt_api import (
+    BluetoothRequestHandler,
+    CommandRefused,
+    ShimmerBluetooth,
+)
 from pyshimmer.bluetooth.bt_commands import (
     GetDeviceNameCommand,
     SetDeviceNameCommand,
@@ -32,7 +36,7 @@ from pyshimmer.bluetooth.bt_commands import (
     ResponseCommand,
 )
 from pyshimmer.bluetooth.bt_serial import BluetoothSerial
-from pyshimmer.dev.fw_version import FirmwareVersion, FirmwareType
+from pyshimmer.dev.fw_version import FirmwareVersion, FirmwareType, FirmwareCapabilities
 from pyshimmer.dev.revisions import (
     HardwareVersion,
     HardwareRevision,
@@ -58,15 +62,24 @@ class TestBluetoothRequestHandler:
         return request.param
 
     @pytest.fixture
+    def fw_caps(self, revision: HardwareRevision) -> FirmwareCapabilities:
+        return FirmwareCapabilities(
+            revision, FirmwareType.LogAndStream, FirmwareVersion(0, 5, 0)
+        )
+
+    @pytest.fixture
     def mock_serial(self, mock_creator: PTYSerialMockCreator) -> BluetoothSerial:
         bt_serial = BluetoothSerial(mock_creator.slave_serial)
         return bt_serial
 
     @pytest.fixture
     def sot(
-        self, mock_serial: BluetoothSerial, revision: HardwareRevision
+        self,
+        mock_serial: BluetoothSerial,
+        revision: HardwareRevision,
+        fw_caps: FirmwareCapabilities,
     ) -> BluetoothRequestHandler:
-        handler = BluetoothRequestHandler(mock_serial, revision)
+        handler = BluetoothRequestHandler(mock_serial, revision, fw_caps)
         return handler
 
     def test_stream_types(self, sot: BluetoothRequestHandler):
@@ -189,6 +202,65 @@ class TestBluetoothRequestHandler:
             False,
         ]
 
+    def test_enqueue_command_refused(
+        self,
+        mock_creator: PTYSerialMockCreator,
+        revision: HardwareRevision,
+        sot: BluetoothRequestHandler,
+    ):
+        cmd = GetDeviceNameCommand(revision)
+        compl, resp = sot.queue_command(cmd)
+
+        r = mock_creator.read_from_master(1)
+        assert r == b"\x7b"
+
+        # The device refuses the command instead of acknowledging it
+        mock_creator.write_to_master(b"\xfe")
+        sot.process_single_input_event()
+
+        # The request is finished, but it did not succeed, and no response for it
+        # will ever arrive
+        assert compl.has_completed() is True
+        assert compl.was_refused() is True
+        assert resp.has_result() is True
+        assert resp.was_refused() is True
+        assert resp.get_result() is None
+
+        with pytest.raises(CommandRefused):
+            compl.wait()
+        with pytest.raises(CommandRefused):
+            resp.wait()
+
+    def test_enqueue_refused_then_next_command_still_runs(
+        self,
+        mock_creator: PTYSerialMockCreator,
+        revision: HardwareRevision,
+        sot: BluetoothRequestHandler,
+    ):
+        cmd1 = GetDeviceNameCommand(revision)
+        cmd2 = GetDeviceNameCommand(revision)
+
+        compl1, resp1 = sot.queue_command(cmd1)
+        compl2, resp2 = sot.queue_command(cmd2)
+
+        r = mock_creator.read_from_master(2)
+        assert r == b"\x7b\x7b"
+
+        # The first is refused, the second acknowledged and answered
+        mock_creator.write_to_master(b"\xfe")
+        mock_creator.write_to_master(b"\xff\x7a\x05\x53\x5f\x50\x50\x47")
+
+        sot.process_single_input_event()
+        assert compl1.was_refused() is True
+
+        sot.process_single_input_event()
+        assert compl2.has_completed() is True
+        assert compl2.was_refused() is False
+
+        sot.process_single_input_event()
+        assert resp2.has_result() is True
+        assert resp2.get_result() == "S_PPG"
+
     def test_queue_command_no_resp(
         self,
         mock_creator: PTYSerialMockCreator,
@@ -281,7 +353,9 @@ class TestBluetoothRequestHandler:
         cmd = GetDeviceNameCommand(revision)
         _ = sot.queue_command(cmd)
 
-        mock_creator.write_to_master(b"\xff\xfe")
+        # Another command's response code. Not a byte the handler dispatches on by
+        # itself, such as 0xFE for a NACK, or the mismatch is never reached
+        mock_creator.write_to_master(b"\xff\x7d")
         sot.process_single_input_event()
 
         with pytest.raises(ValueError):
@@ -439,16 +513,18 @@ class IntegrationTestHelper:
     def queue_initialization_data(
         self, version: HardwareVersion | int
     ) -> tuple[Future, Future]:
-        # The Bluetooth API automatically requests the firmware version upon
-        # initialization. We must prepare a proper response beforehand.
-        req_future_fw = self.submit_req_resp_handler(
-            req_len=1, resp=b"\xff\x2f\x03\x00\x00\x00\x0b\x00"
-        )
-
+        # The Bluetooth API automatically requests the hardware version
+        # and the firmware version upon initialization. We must provide
+        # adequate values here for these requests to suceed.
         hw_version_bin = version.to_bytes(length=1, byteorder="big")
         req_future_hw = self.submit_req_resp_handler(
             req_len=1, resp=b"\xff\x25" + hw_version_bin
         )
+
+        req_future_fw = self.submit_req_resp_handler(
+            req_len=1, resp=b"\xff\x2f\x03\x00\x00\x00\x0b\x00"
+        )
+
         return req_future_fw, req_future_hw
 
     def execute_sot_initialization(
@@ -530,10 +606,11 @@ class TestShimmerBluetoothIntegration:
     def test_context_manager(self, helper: IntegrationTestHelper):
         helper.setup(run_sot_initialize=False)
 
+        req_future_hw = helper.submit_req_resp_handler(req_len=1, resp=b"\xff\x25\x03")
         req_future_fw = helper.submit_req_resp_handler(
             req_len=1, resp=b"\xff\x2f\x03\x00\x00\x00\x0b\x00"
         )
-        req_future_hw = helper.submit_req_resp_handler(req_len=1, resp=b"\xff\x25\x03")
+
         with helper.sot:
             # We check that the API properly asked for the firmware version
             req_data_fw = req_future_fw.result()
@@ -670,8 +747,9 @@ class TestShimmerBluetoothIntegration:
         helper.setup(run_sot_initialize=False, hw_version=hw_version)
 
         # Queue response for version command
-        helper.submit_req_resp_handler(1, b"\xff\x2f\x03\x00\x00\x00\x0f\x04")
         helper.submit_req_resp_handler(1, b"\xff\x25\x03")
+        helper.submit_req_resp_handler(1, b"\xff\x2f\x03\x00\x00\x00\x0f\x04")
+
         # Queue response for disabling the status acknowledgment
         req_future = helper.submit_req_resp_handler(2, b"\xff")
 
@@ -687,6 +765,6 @@ class TestShimmerBluetoothIntegration:
         )
 
         # Queue response for version command
-        helper.submit_req_resp_handler(1, b"\xff\x2f\x03\x00\x00\x00\x0f\x04")
         helper.submit_req_resp_handler(1, b"\xff\x25\x03")
+        helper.submit_req_resp_handler(1, b"\xff\x2f\x03\x00\x00\x00\x0f\x04")
         helper.sot.initialize()

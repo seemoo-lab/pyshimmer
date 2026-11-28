@@ -57,6 +57,7 @@ from pyshimmer.bluetooth.bt_const import (
     DATA_PACKET,
     FULL_STATUS_RESPONSE,
     INSTREAM_CMD_RESPONSE,
+    NACK_COMMAND_PROCESSED,
 )
 from pyshimmer.bluetooth.bt_serial import BluetoothSerial
 from pyshimmer.dev.channels import (
@@ -75,6 +76,21 @@ from pyshimmer.serial_base import ReadAbort
 from pyshimmer.util import fmt_hex, PeekQueue
 
 
+class CommandRefused(Exception):
+    """
+    Raised when the Shimmer answers a command with a NACK instead of an
+    acknowledgment: it understood the request and declined it.
+
+    A refusal is a normal part of the protocol and does not mean the connection
+    is gone. The firmware refuses every command except the SD sync command and an
+    acknowledgment while SD sync is enabled, any set command while the device is
+    sensing, a sync mode mismatch, an out-of-range InfoMem or calibration write,
+    and a handful of commands it accepts but has never implemented.
+    """
+
+    pass
+
+
 class RequestCompletion:
     """
     Returned by the Bluetooth API upon sending a request. Signals the completion of a
@@ -83,15 +99,36 @@ class RequestCompletion:
 
     def __init__(self):
         self.__event = Event()
+        self.__refused = False
 
     def set_completed(self) -> None:
+        self.__event.set()
+
+    def set_refused(self) -> None:
+        """Mark the request as refused by the device
+
+        The request is finished either way, so :meth:`has_completed` returns True,
+        but :meth:`wait` raises instead of returning.
+
+        """
+        self.__refused = True
         self.__event.set()
 
     def has_completed(self) -> bool:
         return self.__event.is_set()
 
+    def was_refused(self) -> bool:
+        return self.__refused
+
     def wait(self) -> None:
+        """Block until the device has answered the request
+
+        :raises CommandRefused: If the device refused the command
+
+        """
         self.__event.wait()
+        if self.__refused:
+            raise CommandRefused("The Shimmer refused the command")
 
 
 class RequestResponse:
@@ -103,6 +140,7 @@ class RequestResponse:
     def __init__(self):
         self.__event = Event()
         self.__r = None
+        self.__refused = False
 
     def has_result(self) -> bool:
         return self.__event.is_set()
@@ -114,8 +152,23 @@ class RequestResponse:
         self.__r = r
         self.__event.set()
 
+    def set_refused(self) -> None:
+        """Mark the request as refused, so that no result will ever arrive"""
+        self.__refused = True
+        self.__event.set()
+
+    def was_refused(self) -> bool:
+        return self.__refused
+
     def wait(self) -> any:
+        """Block until the device has answered the request
+
+        :raises CommandRefused: If the device refused the command
+
+        """
         self.__event.wait()
+        if self.__refused:
+            raise CommandRefused("The Shimmer refused the command")
         return self.get_result()
 
 
@@ -132,11 +185,20 @@ class BluetoothRequestHandler:
         the device, for which we need this class. The revision can bootstrapped
         with a sensible default and updated later with the appropriate
         property setter.
+    :arg fw_caps: The same goes for the firmware capabilities. We must
+        use a sensible default at startup and then the firmware capabilities
+        are updated as soon as the precise firmware version is known.
     """
 
-    def __init__(self, serial: BluetoothSerial, revision: HardwareRevision):
+    def __init__(
+        self,
+        serial: BluetoothSerial,
+        revision: HardwareRevision,
+        fw_caps: FirmwareCapabilities,
+    ):
         self._serial = serial
         self._rev = revision
+        self._fw_caps = fw_caps
 
         self._ack_queue = Queue()
         self._resp_queue = PeekQueue()
@@ -160,6 +222,23 @@ class BluetoothRequestHandler:
         know precisely what device we are talking to during class instantiation.
         """
         self._rev = v
+
+    @property
+    def firmware_capabilities(self) -> FirmwareCapabilities:
+        """
+        The firmware capabilities of the firmware. Allows reasoning about
+        which features are enabled in the firmware.
+        """
+        return self._fw_caps
+
+    @firmware_capabilities.setter
+    def firmware_capabilities(self, v: FirmwareCapabilities) -> None:
+        """
+        Update the firmware capabilities of the device that we're communicating
+        with. This can be necessary because we don't always know the firmware
+        version and capabilities of a device before we communicate with it.
+        """
+        self._fw_caps = v
 
     @property
     def stream_types(self) -> Sequence[tuple[EChannelType, ChannelDataType]]:
@@ -217,6 +296,18 @@ class BluetoothRequestHandler:
             self._resp_queue.put_nowait(cmd_resp_pair)
 
         compl_obj.set_completed()
+
+    def _process_nack(self):
+        self._serial.read_nack()
+        compl_obj, cmd_resp_pair = self._ack_queue.get_nowait()
+
+        if None not in cmd_resp_pair:
+            # A response was expected, but a refused command never produces one,
+            # so the entry is not moved on to the response queue
+            _, return_obj = cmd_resp_pair
+            return_obj.set_refused()
+
+        compl_obj.set_refused()
 
     def _process_data_packet(self):
         packet = DataPacket(self._rev, self._stream_types)
@@ -284,6 +375,8 @@ class BluetoothRequestHandler:
 
         if peek == ACK_COMMAND_PROCESSED:
             self._process_ack()
+        elif peek == NACK_COMMAND_PROCESSED:
+            self._process_nack()
         elif peek == DATA_PACKET:
             self._process_data_packet()
         elif peek == INSTREAM_CMD_RESPONSE:
@@ -368,26 +461,33 @@ class ShimmerBluetooth:
         """
         self._serial = BluetoothSerial(serial)
 
+        # If no specific revision is provided, we simply assume that
+        # we are talking to a Shimmer3. During initialization, we query
+        # the actual revision and update it.
         if revision is None:
             self._revision_is_custom = False
             self._revision = RevisionRegistry.get_revision(HardwareVersion.SHIMMER3)
         else:
             self._revision_is_custom = True
             self._revision = revision
-        # If no specific revision is provided, we simply assume that
-        # we are talking to a Shimmer3. During initialization, we query
-        # the actual revision and update it.
-        self._bluetooth = BluetoothRequestHandler(self._serial, revision=self._revision)
+
+        # We initialize to some sensible defaults until we can ask the
+        # device about its true hardware & firmware.
+        self._hw_version = self._revision.hardware_version
+        self._fw_type = FirmwareType.LogAndStream
+        self._fw_version = FirmwareVersion(0, 0, 0)
+        self._fw_caps = FirmwareCapabilities(
+            self._revision, self._fw_type, self._fw_version
+        )
+
+        self._bluetooth = BluetoothRequestHandler(
+            self._serial, revision=self._revision, fw_caps=self._fw_caps
+        )
 
         self._thread = Thread(target=self._run_readloop, daemon=True)
 
         self._initialized = False
         self._disable_ack = disable_status_ack
-
-        self._fw_type: FirmwareType | None = None
-        self._fw_version: FirmwareVersion | None = None
-        self._fw_caps: FirmwareCapabilities | None = None
-        self._hw_version: HardwareVersion | None = None
 
     @property
     def initialized(self) -> bool:
@@ -401,7 +501,7 @@ class ShimmerBluetooth:
         return self._initialized
 
     @property
-    def firmware_type(self) -> FirmwareType | None:
+    def firmware_type(self) -> FirmwareType:
         """Return the firmware type being run on the device
 
         This property shall only be accessed after invoking initialize().
@@ -412,7 +512,7 @@ class ShimmerBluetooth:
         return self._fw_type
 
     @property
-    def firmware_version(self) -> FirmwareVersion | None:
+    def firmware_version(self) -> FirmwareVersion:
         """Return the firmware version of the device
 
         This property shall only be accessed after invoking initialize().
@@ -434,7 +534,7 @@ class ShimmerBluetooth:
         return self._fw_caps
 
     @property
-    def hardware_version(self) -> HardwareVersion | None:
+    def hardware_version(self) -> HardwareVersion:
         """Return the hardware version of the device
 
         This property shall only be accessed after invoking initialize().
@@ -472,8 +572,6 @@ class ShimmerBluetooth:
         # Start the thread to enable communication with the device
         self._thread.start()
 
-        self._fw_type, self._fw_version = self.get_firmware_version()
-        self._fw_caps = FirmwareCapabilities(self._fw_type, self._fw_version)
         self._hw_version = self.get_device_hardware_version()
 
         # If the revision was set manually, we don't want to automatically
@@ -483,6 +581,11 @@ class ShimmerBluetooth:
             self._revision = self._bluetooth.hardware_revision = (
                 RevisionRegistry.get_revision(self._hw_version)
             )
+
+        self._fw_type, self._fw_version = self.get_firmware_version()
+        self._fw_caps = self._bluetooth.firmware_capabilities = FirmwareCapabilities(
+            self._revision, self._fw_type, self._fw_version
+        )
 
         if self.capabilities.supports_ack_disable and self._disable_ack:
             self.set_status_ack(enabled=False)
