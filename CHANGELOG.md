@@ -18,6 +18,9 @@ The project uses semantic versioning.
 - Move the `get_exg_ch` function into the `HardwareRevision` class
 - Introduce the `HardwareRevision` into the `FirmwareCapabilities` class to include the revision into the reasoning process
 
+### Removed
+- Remove support for Python versions 3.9 and 3.10 as they are now EOL
+
 ## 1.0.0 - 2025-10-25
 
 This is a rebrand of release v0.7.0 as v1.0.0.
