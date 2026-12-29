@@ -17,6 +17,7 @@ The project uses semantic versioning.
   `pyshimmer.dev.channels` were removed.
 - Move the `get_exg_ch` function into the `HardwareRevision` class
 - Introduce the `HardwareRevision` into the `FirmwareCapabilities` class to include the revision into the reasoning process
+- Update the license specifier to GPL 3.0 or later
 
 ### Removed
 - Remove support for Python versions 3.9 and 3.10 as they are now EOL
