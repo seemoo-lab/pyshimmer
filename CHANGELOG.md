@@ -18,6 +18,8 @@ The project uses semantic versioning.
 - Move the `get_exg_ch` function into the `HardwareRevision` class
 - Introduce the `HardwareRevision` into the `FirmwareCapabilities` class to include the revision into the reasoning process
 - Update the license specifier to GPL 3.0 or later
+- The Bluetooth API `get_status` command now returns a set of Enum values
+  instead of a list of boolean values.
 
 ### Removed
 - Remove support for Python versions 3.9 and 3.10 as they are now EOL

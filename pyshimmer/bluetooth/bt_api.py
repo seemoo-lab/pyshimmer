@@ -635,9 +635,8 @@ class ShimmerBluetooth:
         """Add a status callback which is called when a new status update from the
         Shimmer arrives
 
-        :param cb: a function with a single argument. The argument is the same value is
-            the return value of the
-            :meth:`pyshimmer.bluetooth.bt_api.ShimmerBluetooth.get_status` method.
+        :param cb: a function with a single argument. The argument is a set of active status flags
+            return by the Shimmer device
         """
         self._bluetooth.add_status_callback(cb)
 
@@ -713,12 +712,10 @@ class ShimmerBluetooth:
         """
         self._process_and_wait(SetRealTimeClockCommand(self._revision, time_sec))
 
-    def get_status(self) -> list[bool]:
+    def get_status(self) -> set[StatusFlag]:
         """Get the status of the device
 
-        :return: A list of 8 bools which signal:
-            dev_docked, dev_sensing, rtc_set, dev_logging, dev_streaming,
-            sd_card_present, sd_error, status_red_led
+        :return: A set of active flags which have been set by the Shimmer device
         """
         return self._process_and_wait(
             GetStatusCommand(self._revision, self._fw_caps.status_byte_count)
