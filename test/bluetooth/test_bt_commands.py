@@ -49,9 +49,9 @@ from pyshimmer.bluetooth.bt_commands import (
     GetAllCalibrationCommand,
 )
 from pyshimmer.bluetooth.bt_serial import BluetoothSerial
+from pyshimmer.dev.base import StatusFlag
 from pyshimmer.dev.channels import EChannelType, ESensorGroup
 from pyshimmer.dev.fw_version import FirmwareType
-
 from pyshimmer.dev.revisions import HardwareVersion, HardwareRevision, RevisionRegistry
 from pyshimmer.test_util import MockSerial
 
@@ -175,26 +175,46 @@ class TestBluetoothCommands:
     @pytest.mark.parametrize("rev", RevisionRegistry.ALL_REVISIONS)
     def test_get_status_command(self, rev: HardwareRevision):
         cmd = GetStatusCommand(rev)
-        expected_result = [True, False, True, False, False, True, False, False]
+        expected_result = {StatusFlag.DOCKED, StatusFlag.RTC_SET, StatusFlag.SD_PRESENT}
         self.assert_cmd(cmd, b"\x72", b"\x8a\x71", b"\x8a\x71\x25", expected_result)
 
     @pytest.mark.parametrize("rev", RevisionRegistry.ALL_REVISIONS)
     @pytest.mark.parametrize(
-        "status_byte_count, status_bin",
-        [(1, b"\x25"), (2, b"\x25\x00"), (2, b"\x25\x01")],
+        "status_byte_count, status_bin, expected_result",
+        [
+            (
+                1,
+                b"\x25",
+                {StatusFlag.DOCKED, StatusFlag.RTC_SET, StatusFlag.SD_PRESENT},
+            ),
+            (
+                2,
+                b"\x25\x00",
+                {StatusFlag.DOCKED, StatusFlag.RTC_SET, StatusFlag.SD_PRESENT},
+            ),
+            (
+                2,
+                b"\x25\x01",
+                {
+                    StatusFlag.DOCKED,
+                    StatusFlag.RTC_SET,
+                    StatusFlag.SD_PRESENT,
+                    StatusFlag.USB_PLUGGED,
+                },
+            ),
+        ],
     )
     def test_get_status_command_byte_count(
-        self, rev: HardwareRevision, status_byte_count: int, status_bin: bytes
+        self,
+        rev: HardwareRevision,
+        status_byte_count: int,
+        status_bin: bytes,
+        expected_result: set[StatusFlag],
     ):
-        serial, mock = self.create_mock()
         cmd = GetStatusCommand(rev, status_byte_count)
-
-        # The byte after the status belongs to the next message
-        mock.test_put_read_data(b"\x8a\x71" + status_bin + b"\xff")
-        r = cmd.receive(serial)
-
-        assert r == [True, False, True, False, False, True, False, False]
-        assert mock.test_get_remaining_read_data() == b"\xff"
+        self.assert_cmd(
+            cmd, b"\x72", b"\x8a\x71", b"\x8a\x71" + status_bin, expected_result
+        )
 
     @pytest.mark.parametrize("rev", RevisionRegistry.ALL_REVISIONS)
     def test_get_firmware_version_command(self, rev: HardwareRevision):

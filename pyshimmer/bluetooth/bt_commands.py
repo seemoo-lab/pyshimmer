@@ -21,6 +21,7 @@ from collections.abc import Iterable
 
 from pyshimmer.bluetooth.bt_const import *
 from pyshimmer.bluetooth.bt_serial import BluetoothSerial
+from pyshimmer.dev.base import StatusFlag
 from pyshimmer.dev.calibration import AllCalibration
 from pyshimmer.dev.channels import (
     ChannelDataType,
@@ -31,7 +32,6 @@ from pyshimmer.dev.exg import ExGRegister
 from pyshimmer.dev.fw_version import FirmwareType
 from pyshimmer.dev.revisions import HardwareRevision, HardwareVersion
 from pyshimmer.util import (
-    bit_is_set,
     resp_code_to_bytes,
     calibrate_u12_adc_value,
     battery_voltage_to_percent,
@@ -363,25 +363,6 @@ class SetRealTimeClockCommand(ShimmerCommand):
 
 class GetStatusCommand(ResponseCommand):
 
-    STATUS_DOCKED_BF = 1 << 0
-    STATUS_SENSING_BF = 1 << 1
-    STATUS_RTC_SET_BF = 1 << 2
-    STATUS_LOGGING_BF = 1 << 3
-    STATUS_STREAMING_BF = 1 << 4
-    STATUS_SD_PRESENT_BF = 1 << 5
-    STATUS_SD_ERROR_BF = 1 << 6
-    STATUS_RED_LED_BF = 1 << 7
-    STATUS_BITFIELDS = (
-        STATUS_DOCKED_BF,
-        STATUS_SENSING_BF,
-        STATUS_RTC_SET_BF,
-        STATUS_LOGGING_BF,
-        STATUS_STREAMING_BF,
-        STATUS_SD_PRESENT_BF,
-        STATUS_SD_ERROR_BF,
-        STATUS_RED_LED_BF,
-    )
-
     def __init__(self, rev: HardwareRevision, status_byte_count: int = 1):
         """Retrieve the current status of the device
 
@@ -394,19 +375,16 @@ class GetStatusCommand(ResponseCommand):
         super().__init__(rev, FULL_STATUS_RESPONSE)
         self._status_byte_count = status_byte_count
 
-    def unpack_status_bitfields(self, val: int) -> list[bool]:
-        values = [bit_is_set(val, f) for f in self.STATUS_BITFIELDS]
-        return values
-
     def send(self, ser: BluetoothSerial) -> None:
         ser.write_command(GET_STATUS_COMMAND)
 
     def receive(self, ser: BluetoothSerial) -> any:
-        bitfields = ser.read_response(self.get_response_code(), arg_format="B")
-        # Any further status bytes, such as the USB plugged-in state that newer
-        # Shimmer3R firmware sends, must still be consumed to keep the stream aligned
-        ser.read(self._status_byte_count - 1)
-        return self.unpack_status_bitfields(bitfields)
+        # We only read the response code and then manually the status data
+        # to avoid using the struct codes
+        ser.read_response(self.get_response_code())
+        status_bin = ser.read(self._status_byte_count)
+        status = int.from_bytes(status_bin, byteorder="little")
+        return StatusFlag.from_bitfield(status)
 
 
 class GetFirmwareVersionCommand(ResponseCommand):
