@@ -369,8 +369,12 @@ class GetStatusCommand(ResponseCommand):
         :param rev: The hardware revision of the Shimmer device this command
             will be sent to
         :param status_byte_count: The number of status bytes the device sends, see
-            :attr:`FirmwareCapabilities.status_byte_count`. Only the first one is
-            decoded, but all of them are read.
+            :attr:`FirmwareCapabilities.status_byte_count`. The command can read one
+            or two bytes of status information. If the parameter is set to one,
+            only a single status byte will be read and only the flags present in the
+            first byte will be parsed. If the parameter is set to two, two byte will
+            be read and the flags present in both the first and the second byte will
+            be parsed and returned.
         """
         super().__init__(rev, FULL_STATUS_RESPONSE)
         self._status_byte_count = status_byte_count
