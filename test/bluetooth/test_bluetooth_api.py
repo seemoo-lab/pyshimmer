@@ -22,7 +22,7 @@ from typing import BinaryIO
 
 import pytest
 
-from pyshimmer import EChannelType, ChannelDataType
+from pyshimmer import EChannelType, ChannelDataType, StatusFlag
 from pyshimmer.bluetooth.bt_api import (
     BluetoothRequestHandler,
     CommandRefused,
@@ -192,16 +192,7 @@ class TestBluetoothRequestHandler:
 
         sot.process_single_input_event()
         assert resp2.has_result() is True
-        assert resp2.get_result() == [
-            True,
-            False,
-            False,
-            False,
-            False,
-            True,
-            False,
-            False,
-        ]
+        assert resp2.get_result() == {StatusFlag.DOCKED, StatusFlag.SD_PRESENT}
 
     def test_enqueue_command_refused(
         self,
