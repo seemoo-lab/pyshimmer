@@ -16,7 +16,7 @@
 
 from .bluetooth.bt_api import ShimmerBluetooth, CommandRefused
 from .bluetooth.bt_commands import DataPacket
-from .dev.base import DEFAULT_BAUDRATE
+from .dev.base import DEFAULT_BAUDRATE, StatusFlag
 from .dev.channels import ChannelDataType, EChannelType, ESensorGroup
 from .dev.exg import ExGMux, ExGRLDLead, ERLDRef, ExGRegister
 from .dev.fw_version import FirmwareType, FirmwareVersion

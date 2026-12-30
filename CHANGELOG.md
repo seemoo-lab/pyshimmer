@@ -18,9 +18,19 @@ The project uses semantic versioning.
 - Move the `get_exg_ch` function into the `HardwareRevision` class
 - Introduce the `HardwareRevision` into the `FirmwareCapabilities` class to include the revision into the reasoning process
 - Update the license specifier to GPL 3.0 or later
+- The Bluetooth API `get_status` command now returns a set of Enum values
+  instead of a list of boolean values.
 
 ### Removed
 - Remove support for Python versions 3.9 and 3.10 as they are now EOL
+
+### Fixed
+- From LogAndStream v1.0.24 on, the Shimmer3R sends a second status byte, which
+  holds the USB plugged-in state. The Bluetooth API read only the first and took
+  the second for the start of the next message. That misaligned a data stream,
+  or stopped the read loop and left every later command blocked. The number of
+  status bytes now follows the hardware revision and the firmware version, see
+  `FirmwareCapabilities.status_byte_count`.
 
 ## 1.0.0 - 2025-10-25
 

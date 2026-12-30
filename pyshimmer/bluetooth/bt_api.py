@@ -71,6 +71,7 @@ from pyshimmer.dev.fw_version import (
     FirmwareVersion,
     FirmwareCapabilities,
 )
+from pyshimmer.dev.base import StatusFlag
 from pyshimmer.dev.revisions import HardwareVersion, HardwareRevision, RevisionRegistry
 from pyshimmer.serial_base import ReadAbort
 from pyshimmer.util import fmt_hex, PeekQueue
@@ -270,17 +271,16 @@ class BluetoothRequestHandler:
         """
         self._stream_cbs.remove(cb)
 
-    def add_status_callback(self, cb: Callable[[list[bool]], None]) -> None:
+    def add_status_callback(self, cb: Callable[[set[StatusFlag]], None]) -> None:
         """Add a status callback which is called when a new status update from the
         Shimmer arrives
 
-        :param cb: a function with a single argument. The argument is the same value is
-            the return value of the
-            :meth:`pyshimmer.bluetooth.bt_api.ShimmerBluetooth.get_status` method.
+        :param cb: a function with a single argument. The argument is set of status flags
+            that were returned by the Shimmer.
         """
         self._status_cbs += [cb]
 
-    def remove_status_callback(self, cb: Callable[[list[bool]], None]) -> None:
+    def remove_status_callback(self, cb: Callable[[set[StatusFlag]], None]) -> None:
         """Remove the callback from the list of active callbacks
 
         :param cb: The callback function to remove
@@ -342,7 +342,7 @@ class BluetoothRequestHandler:
     def _process_status_update(self):
         # Called if the status response was not triggered by a command but sent by the
         # Shimmer as the result of an event
-        status_cmd = GetStatusCommand(self._rev)
+        status_cmd = GetStatusCommand(self._rev, self._fw_caps.status_byte_count)
         r = status_cmd.receive(self._serial)
 
         for cb in self._status_cbs:
@@ -631,17 +631,16 @@ class ShimmerBluetooth:
         """
         self._bluetooth.remove_stream_callback(cb)
 
-    def add_status_callback(self, cb: Callable[[list[bool]], None]) -> None:
+    def add_status_callback(self, cb: Callable[[set[StatusFlag]], None]) -> None:
         """Add a status callback which is called when a new status update from the
         Shimmer arrives
 
-        :param cb: a function with a single argument. The argument is the same value is
-            the return value of the
-            :meth:`pyshimmer.bluetooth.bt_api.ShimmerBluetooth.get_status` method.
+        :param cb: a function with a single argument. The argument is a set of active status flags
+            return by the Shimmer device
         """
         self._bluetooth.add_status_callback(cb)
 
-    def remove_status_callback(self, cb: Callable[[list[bool]], None]) -> None:
+    def remove_status_callback(self, cb: Callable[[set[StatusFlag]], None]) -> None:
         """Remove the callback from the list of active callbacks
 
         :param cb: The callback function to remove
@@ -713,14 +712,14 @@ class ShimmerBluetooth:
         """
         self._process_and_wait(SetRealTimeClockCommand(self._revision, time_sec))
 
-    def get_status(self) -> list[bool]:
+    def get_status(self) -> set[StatusFlag]:
         """Get the status of the device
 
-        :return: A list of 8 bools which signal:
-            dev_docked, dev_sensing, rtc_set, dev_logging, dev_streaming,
-            sd_card_present, sd_error, status_red_led
+        :return: A set of active flags which have been set by the Shimmer device
         """
-        return self._process_and_wait(GetStatusCommand(self._revision))
+        return self._process_and_wait(
+            GetStatusCommand(self._revision, self._fw_caps.status_byte_count)
+        )
 
     def get_firmware_version(self) -> tuple[FirmwareType, FirmwareVersion]:
         """Get the version of the running firmware

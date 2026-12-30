@@ -15,13 +15,14 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 from __future__ import annotations
 
+import struct
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, Future
 from typing import BinaryIO
 
 import pytest
 
-from pyshimmer import EChannelType, ChannelDataType
+from pyshimmer import EChannelType, ChannelDataType, StatusFlag
 from pyshimmer.bluetooth.bt_api import (
     BluetoothRequestHandler,
     CommandRefused,
@@ -61,11 +62,15 @@ class TestBluetoothRequestHandler:
     def revision(self, request) -> HardwareRevision:
         return request.param
 
+    @pytest.fixture(params=[FirmwareVersion(0, 5, 0), FirmwareVersion(1, 0, 25)])
+    def fw_version(self, request) -> FirmwareVersion:
+        return request.param
+
     @pytest.fixture
-    def fw_caps(self, revision: HardwareRevision) -> FirmwareCapabilities:
-        return FirmwareCapabilities(
-            revision, FirmwareType.LogAndStream, FirmwareVersion(0, 5, 0)
-        )
+    def fw_caps(
+        self, revision: HardwareRevision, fw_version: FirmwareVersion
+    ) -> FirmwareCapabilities:
+        return FirmwareCapabilities(revision, FirmwareType.LogAndStream, fw_version)
 
     @pytest.fixture
     def mock_serial(self, mock_creator: PTYSerialMockCreator) -> BluetoothSerial:
@@ -191,16 +196,7 @@ class TestBluetoothRequestHandler:
 
         sot.process_single_input_event()
         assert resp2.has_result() is True
-        assert resp2.get_result() == [
-            True,
-            False,
-            False,
-            False,
-            False,
-            True,
-            False,
-            False,
-        ]
+        assert resp2.get_result() == {StatusFlag.DOCKED, StatusFlag.SD_PRESENT}
 
     def test_enqueue_command_refused(
         self,
@@ -332,16 +328,41 @@ class TestBluetoothRequestHandler:
 
         sot.process_single_input_event()
         assert resp.has_result() is True
-        assert resp.get_result() == [
-            True,
-            False,
-            False,
-            False,
-            False,
-            True,
-            False,
-            False,
-        ]
+        assert resp.get_result() == {StatusFlag.DOCKED, StatusFlag.SD_PRESENT}
+
+    @pytest.mark.parametrize("status_payload", [b"\x21", b"\x21\x00", b"\x21\x01"])
+    def test_get_status_command_with_subsequent_command(
+        self,
+        mock_creator: PTYSerialMockCreator,
+        revision: HardwareRevision,
+        sot: BluetoothRequestHandler,
+        status_payload: bytes,
+    ):
+        compl1, resp1 = sot.queue_command(
+            GetStatusCommand(revision, len(status_payload))
+        )
+        compl2, resp2 = sot.queue_command(GetDeviceNameCommand(revision))
+
+        r = mock_creator.read_from_master(2)
+        assert r == b"\x72\x7b"
+
+        mock_creator.write_to_master(b"\xff\x8a\x71" + status_payload)
+        mock_creator.write_to_master(b"\xff\x7a\x05\x53\x5f\x50\x50\x47")
+
+        sot.process_single_input_event()
+        sot.process_single_input_event()
+        assert compl1.has_completed()
+
+        expected_status_int = int.from_bytes(status_payload, "little")
+        expected_flags = StatusFlag.from_bitfield(expected_status_int)
+        assert resp1.get_result() == expected_flags
+
+        # The whole status was read, so the next reply is still intact
+        sot.process_single_input_event()
+        assert compl2.has_completed() is True
+
+        sot.process_single_input_event()
+        assert resp2.get_result() == "S_PPG"
 
     def test_incorrect_resp_code_fail(
         self,
@@ -395,64 +416,107 @@ class TestBluetoothRequestHandler:
         assert pkt[EChannelType.TIMESTAMP] == 0xB2D11E
         assert pkt[EChannelType.INTERNAL_ADC_A1] == 0x06FC
 
-    def test_get_status_response(
-        self, mock_creator: PTYSerialMockCreator, sot: BluetoothRequestHandler
+    def test_get_status_response_wo_request(
+        self,
+        mock_creator: PTYSerialMockCreator,
+        sot: BluetoothRequestHandler,
+        fw_caps: FirmwareCapabilities,
     ):
-        status_resp: list[list[bool]] = []
+        status_resp: list[set[StatusFlag]] = []
 
-        stat_pkt_1 = b"\x8a\x71\x20"
-        stat_pkt_2 = b"\x8a\x71\x21"
+        if fw_caps.status_byte_count == 1:
+            packets = [
+                b"\x8a\x71\x20",
+                b"\x8a\x71\x21",
+            ]
+            expected = [
+                {StatusFlag.SD_PRESENT},
+                {StatusFlag.DOCKED, StatusFlag.SD_PRESENT},
+            ]
+        elif fw_caps.status_byte_count == 2:
+            packets = [
+                b"\x8a\x71\x20\x01",
+                b"\x8a\x71\x21\x01",
+            ]
+            expected = [
+                {StatusFlag.SD_PRESENT, StatusFlag.USB_PLUGGED},
+                {StatusFlag.DOCKED, StatusFlag.SD_PRESENT, StatusFlag.USB_PLUGGED},
+            ]
+        else:
+            raise
+
         sot.add_status_callback(status_resp.append)
 
-        mock_creator.write_to_master(stat_pkt_1)
-        mock_creator.write_to_master(stat_pkt_2)
+        for pkt in packets:
+            mock_creator.write_to_master(pkt)
 
         sot.process_single_input_event()
         assert len(status_resp) == 1
-        assert status_resp[0] == [False, False, False, False, False, True, False, False]
+        assert status_resp[0] == expected[0]
 
         sot.process_single_input_event()
         assert len(status_resp) == 2
-        assert status_resp[1] == [True, False, False, False, False, True, False, False]
+        assert status_resp[1] == expected[1]
 
-    def test_get_status_response_update_mixed(
+    @pytest.mark.parametrize(
+        "revision, fw_version, status_payload, expected",
+        [
+            (
+                RevisionRegistry.REV_SHIMMER3,
+                FirmwareVersion(1, 0, 23),
+                b"\x20",
+                {StatusFlag.SD_PRESENT},
+            ),
+            (
+                RevisionRegistry.REV_SHIMMER3R,
+                FirmwareVersion(1, 0, 23),
+                b"\x20",
+                {StatusFlag.SD_PRESENT},
+            ),
+            (
+                RevisionRegistry.REV_SHIMMER3,
+                FirmwareVersion(1, 0, 24),
+                b"\x20",
+                {StatusFlag.SD_PRESENT},
+            ),
+            (
+                RevisionRegistry.REV_SHIMMER3R,
+                FirmwareVersion(1, 0, 24),
+                b"\x20\x01",
+                {StatusFlag.SD_PRESENT, StatusFlag.USB_PLUGGED},
+            ),
+        ],
+        indirect=["revision", "fw_version"],
+    )
+    def test_get_status_response_in_stream(
         self,
         mock_creator: PTYSerialMockCreator,
         revision: HardwareRevision,
         sot: BluetoothRequestHandler,
+        status_payload: bytes,
+        expected: set[StatusFlag],
     ):
-        stat_pkt_1 = b"\x8a\x71\x20"
-        stat_pkt_2 = b"\x8a\x71\x21"
-
-        status_resp: list[list[bool]] = []
+        status_resp: list[set[StatusFlag]] = []
         sot.add_status_callback(status_resp.append)
 
-        compl, resp = sot.queue_command(GetStatusCommand(revision))
-        r = mock_creator.read_from_master(1)
-        assert r == b"\x72"
+        results: list[DataPacket] = []
+        ch_types = [EChannelType.TIMESTAMP, EChannelType.INTERNAL_ADC_A1]
+        sot.stream_types = [(c, revision.get_channel_dtype(c)) for c in ch_types]
+        sot.add_stream_callback(results.append)
 
-        mock_creator.write_to_master(b"\xff" + stat_pkt_1)
-        mock_creator.write_to_master(stat_pkt_2)
-
-        sot.process_single_input_event()
-        assert compl.has_completed() is True
-
-        sot.process_single_input_event()
-        assert resp.has_result() is True
-        assert resp.get_result() == [
-            False,
-            False,
-            False,
-            False,
-            False,
-            True,
-            False,
-            False,
-        ]
+        # The device pushes a status in the middle of a stream of data packets
+        mock_creator.write_to_master(b"\x8a\x71" + status_payload)
+        mock_creator.write_to_master(b"\x00\xde\xd0\xb2\x26\x07")
 
         sot.process_single_input_event()
         assert len(status_resp) == 1
-        assert status_resp[0] == [True, False, False, False, False, True, False, False]
+        assert status_resp[0] == expected
+
+        # The whole status was read, so the data packet after it is still intact
+        sot.process_single_input_event()
+        assert len(results) == 1
+        assert results[0][EChannelType.TIMESTAMP] == 0xB2D0DE
+        assert results[0][EChannelType.INTERNAL_ADC_A1] == 0x0726
 
     def test_clear_queues(
         self,
@@ -511,7 +575,9 @@ class IntegrationTestHelper:
         return self.submit_handler_fn(master_fn)
 
     def queue_initialization_data(
-        self, version: HardwareVersion | int
+        self,
+        version: HardwareVersion | int,
+        fw_version: FirmwareVersion = FirmwareVersion(0, 11, 0),
     ) -> tuple[Future, Future]:
         # The Bluetooth API automatically requests the hardware version
         # and the firmware version upon initialization. We must provide
@@ -521,8 +587,15 @@ class IntegrationTestHelper:
             req_len=1, resp=b"\xff\x25" + hw_version_bin
         )
 
+        fw_version_bin = struct.pack(
+            "<HHBB",
+            FirmwareType.LogAndStream,
+            fw_version.major,
+            fw_version.minor,
+            fw_version.rel,
+        )
         req_future_fw = self.submit_req_resp_handler(
-            req_len=1, resp=b"\xff\x2f\x03\x00\x00\x00\x0b\x00"
+            req_len=1, resp=b"\xff\x2f" + fw_version_bin
         )
 
         return req_future_fw, req_future_hw
@@ -699,21 +772,85 @@ class TestShimmerBluetoothIntegration:
     ):
         helper.setup(run_sot_initialize=True, hw_version=hw_version)
 
-        pkts = []
-
-        def status_handler(new_pkt: list[bool]) -> None:
-            pkts.append(new_pkt)
-
-        helper.sot.add_status_callback(status_handler)
+        pkts: list[set[StatusFlag]] = []
+        helper.sot.add_status_callback(pkts.append)
 
         helper.submit_req_resp_handler(1, b"\x8a\x71\x20\xff\x7a\x03ABC")
         r = helper.sot.get_device_name()
         assert r == "ABC"
 
         assert len(pkts) == 1
-        pkt = pkts[0]
+        assert pkts[0] == {StatusFlag.SD_PRESENT}
 
-        assert pkt == [False, False, False, False, False, True, False, False]
+    @pytest.mark.parametrize(
+        "hw_version, fw_version, status_payload, expected_flags",
+        [
+            # A Shimmer3 sends a single status byte, whatever its firmware version
+            (
+                HardwareVersion.SHIMMER3,
+                FirmwareVersion(1, 0, 24),
+                b"\x20",
+                {StatusFlag.SD_PRESENT},
+            ),
+            # A Shimmer3R adds the USB plugged-in state from LogAndStream v1.0.24
+            (
+                HardwareVersion.SHIMMER3R,
+                FirmwareVersion(1, 0, 23),
+                b"\x20",
+                {StatusFlag.SD_PRESENT},
+            ),
+            (
+                HardwareVersion.SHIMMER3R,
+                FirmwareVersion(1, 0, 24),
+                b"\x20\x00",
+                {StatusFlag.SD_PRESENT},
+            ),
+            (
+                HardwareVersion.SHIMMER3R,
+                FirmwareVersion(1, 0, 24),
+                b"\x20\x01",
+                {StatusFlag.SD_PRESENT, StatusFlag.USB_PLUGGED},
+            ),
+        ],
+    )
+    def test_status_byte_count(
+        self,
+        helper: IntegrationTestHelper,
+        hw_version: HardwareVersion,
+        fw_version: FirmwareVersion,
+        status_payload: bytes,
+        expected_flags: set[StatusFlag],
+    ):
+        helper.setup(run_sot_initialize=False)
+
+        helper.queue_initialization_data(hw_version, fw_version)
+        # Firmware this recent supports disabling the status acknowledgment, which
+        # the API does during initialization
+        # For this, we push an acknowledgment to the response stream
+        ack_disable_ftr = helper.submit_req_resp_handler(2, b"\xff")
+        helper.sot.initialize()
+        assert ack_disable_ftr.result() == b"\xa3\x00"
+
+        status_updates = []
+        helper.sot.add_status_callback(status_updates.append)
+        pkts = []
+        helper.sot.add_stream_callback(pkts.append)
+
+        # The reply to a status request
+        helper.submit_req_resp_handler(1, b"\xff\x8a\x71" + status_payload)
+        r = helper.sot.get_status()
+        assert r == expected_flags
+
+        # A pushed status, followed by the reply to the next command
+        helper.submit_req_resp_handler(
+            1, b"\x8a\x71" + status_payload + b"\xff\x7a\x03ABC"
+        )
+        r = helper.sot.get_device_name()
+        assert r == "ABC"
+
+        assert status_updates == [expected_flags]
+        # No status byte was taken for the start of a data packet
+        assert pkts == []
 
     def test_get_firmware_version(
         self, helper: IntegrationTestHelper, hw_version: HardwareVersion
