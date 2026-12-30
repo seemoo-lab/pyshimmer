@@ -631,7 +631,7 @@ class ShimmerBluetooth:
         """
         self._bluetooth.remove_stream_callback(cb)
 
-    def add_status_callback(self, cb: Callable[[list[bool]], None]) -> None:
+    def add_status_callback(self, cb: Callable[[set[StatusFlag]], None]) -> None:
         """Add a status callback which is called when a new status update from the
         Shimmer arrives
 
@@ -641,7 +641,7 @@ class ShimmerBluetooth:
         """
         self._bluetooth.add_status_callback(cb)
 
-    def remove_status_callback(self, cb: Callable[[list[bool]], None]) -> None:
+    def remove_status_callback(self, cb: Callable[[set[StatusFlag]], None]) -> None:
         """Remove the callback from the list of active callbacks
 
         :param cb: The callback function to remove

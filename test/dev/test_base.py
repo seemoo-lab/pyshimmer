@@ -11,7 +11,7 @@ class TestStatusFlag:
         assert r == set(StatusFlag)
 
         r = StatusFlag.from_bitfield(0x01)
-        assert r == {StatusFlag.STATUS_DOCKED}
+        assert r == {StatusFlag.DOCKED}
 
         r = StatusFlag.from_bitfield(0x0100)
-        assert r == {StatusFlag.STATUS_USB_PLUGGED}
+        assert r == {StatusFlag.USB_PLUGGED}
